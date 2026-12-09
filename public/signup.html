@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f7fc">
+  <title>Create account · FindMate AI</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/theme.css">
+  <script defer src="/auth.js"></script>
+</head>
+<body class="auth-page" data-auth-mode="signup">
+  <header class="topbar"><a class="brand" href="/"><span class="brand-icon">✳</span><span>findmate<span class="brand-ai">.ai</span></span></a><a class="nav-link" href="/login.html">Log in</a></header>
+  <main class="auth-main"><section class="auth-card"><div class="eyebrow"><span class="tiny-spark">✳</span> A LITTLE HELP GOES A LONG WAY</div><h1>Find your <em>people.</em></h1><p>Create an account to post reports and coordinate a safe handoff.</p><form class="auth-form" id="auth-form" novalidate><label>Your name<input type="text" name="name" required autocomplete="name" minlength="2" maxlength="70" placeholder="How should we call you?"></label><label>Email address<input type="email" name="email" required autocomplete="email" maxlength="254" placeholder="you@example.com"></label><label>Password<input type="password" name="password" required autocomplete="new-password" minlength="12" maxlength="128" placeholder="At least 12 characters"></label><label>Confirm password<input type="password" name="confirmPassword" required autocomplete="new-password" minlength="12" maxlength="128" placeholder="Type it one more time"></label><p class="auth-error" id="auth-error" role="alert" hidden></p><button class="button button-dark" type="submit">Create account <span>↗</span></button></form><p class="auth-switch">Already have an account? <a href="/login.html">Log in</a></p><p class="auth-kicker">Passwords are stored as salted scrypt hashes. Location sharing stays optional.</p></section></main>
+  <footer><a class="brand footer-brand" href="/"><span class="brand-icon">✳</span><span>findmate<span class="brand-ai">.ai</span></span></a><p>Made for the moments that matter. <span>♡</span></p></footer>
+</body>
+</html>

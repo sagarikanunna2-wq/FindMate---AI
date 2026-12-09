@@ -1,0 +1,294 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+
+test('authentication, reports, nearby search, private verification, messaging and handoff', async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'findmate-test-'));
+  const port = 19000 + Math.floor(Math.random() * 20000);
+  const base = `http://127.0.0.1:${port}`;
+  let geocodeCalls = 0, geocodeUserAgent = '';
+  const nominatim = http.createServer((req, res) => {
+    geocodeCalls++; geocodeUserAgent = req.headers['user-agent'];
+    const query = new URL(req.url, 'http://localhost').searchParams.get('q');
+    res.setHeader('content-type', 'application/json');
+    if (query === 'Provider failure') { res.statusCode = 503; return res.end('{"error":"unavailable"}'); }
+    if (query === 'Nowhere test') return res.end('[]');
+    res.end(JSON.stringify([{ lat: '12.9716', lon: '77.5946', display_name: 'Cubbon Park, Bengaluru, Karnataka, India' }]));
+  });
+  await new Promise(resolve => nominatim.listen(0, '127.0.0.1', resolve));
+  const nominatimUrl = `http://127.0.0.1:${nominatim.address().port}/search`;
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    cwd: path.join(__dirname, '..'),
+    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DATABASE_PATH: path.join(temp, 'test.sqlite'), UPLOAD_DIR: path.join(temp, 'uploads'), SEED_DEMO: 'false', NOMINATIM_URL: nominatimUrl, AUTH_LOGIN_ACCOUNT_LIMIT: '2', AUTH_LOGIN_IP_LIMIT: '40', AUTH_SIGNUP_LIMIT: '40', AUTH_RATE_WINDOW_MS: '60000' },
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true
+  });
+  let serverLog = '';
+  child.stdout.on('data', chunk => { serverLog += chunk.toString(); });
+  child.stderr.on('data', chunk => { serverLog += chunk.toString(); });
+  const call = async (route, init = {}) => {
+    const response = await fetch(base + route, init);
+    const data = response.headers.get('content-type')?.includes('application/json') ? await response.json() : await response.arrayBuffer();
+    return { response, data };
+  };
+  const cookieOf = response => response.headers.getSetCookie()[0].split(';')[0];
+  const withCookie = (cookie, init = {}) => ({ ...init, headers: { ...init.headers, cookie } });
+  async function signup(name, email) {
+    return call('/api/auth/signup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, email, password: 'rocket-backpack-2026!' }) });
+  }
+  try {
+    let ready = false, healthError = '';
+    for (let i = 0; i < 80; i++) {
+      if (child.exitCode !== null) throw new Error(`App exited early with ${child.exitCode}: ${serverLog}`);
+      try { const r = await fetch(`${base}/api/health`); if (r.ok) { ready = true; break; } healthError = `HTTP ${r.status}`; } catch (error) { healthError = error.message; }
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    assert.equal(ready, true, `server starts and initializes SQLite: ${serverLog}; health: ${healthError}`);
+    const page = await fetch(base);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /Out there,/);
+    assert.equal((await fetch(`${base}/login.html`)).status, 200);
+    assert.equal((await fetch(`${base}/signup.html`)).status, 200);
+    const appScript = await fetch(`${base}/app.js`);
+    assert.equal(appScript.status, 200);
+    const clientScript = await appScript.text();
+    assert.match(clientScript, /nearby-radius/);
+    assert.match(clientScript, /Number\(m\.senderId\) === Number\(currentUser\?\.id\)/, 'chat bubble alignment compares authenticated sender IDs');
+    const styles = await (await fetch(`${base}/styles.css`)).text();
+    assert.match(styles, /\.message-bubble\{[^}]*align-self:flex-start/, 'other participant messages are left aligned');
+    assert.match(styles, /\.message-bubble\.mine\{[^}]*align-self:flex-end/, "authenticated user's messages are right aligned");
+    assert.equal((clientScript.match(/\$\$\('\.filter'\)\.forEach\(button => button\.addEventListener\('click'/g) || []).length, 1, 'filter buttons have one click handler each');
+    assert.match(clientScript, /reportsRequestId\+\+; reports = \[\]/, 'Nearby clears stale results while permission is pending');
+    let geocoded = await call('/api/geocode', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ place: '  Cubbon Park  ' }) });
+    assert.equal(geocoded.response.status, 200);
+    assert.deepEqual([geocoded.data.latitude, geocoded.data.longitude], [12.97, 77.59]);
+    assert.match(geocoded.data.displayName, /Cubbon Park/);
+    assert.match(geocodeUserAgent, /^FindMateAI\/1\.0/);
+    const firstGeocodeCalls = geocodeCalls;
+    geocoded = await call('/api/geocode', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ place: 'cubbon park' }) });
+    assert.equal(geocoded.data.cached, true);
+    assert.equal(geocodeCalls, firstGeocodeCalls, 'normalized place lookups are cached');
+    assert.equal((await call('/api/geocode', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ place: 'xy' }) })).response.status, 400);
+    assert.equal((await call('/api/geocode', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ place: 'Nowhere test' }) })).response.status, 404);
+    assert.equal((await call('/api/geocode', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ place: 'Provider failure' }) })).response.status, 503);
+    let result = await call('/api/reports');
+    assert.deepEqual(result.data.counts, { all: 0, lost: 0, found: 0 });
+    assert.equal((await call('/api/dashboard')).response.status, 401);
+    assert.equal((await call('/api/reports', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).response.status, 401);
+    assert.equal((await call('/api/auth/signup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Test User', email: 'weak@example.test', password: 'short' }) })).response.status, 400);
+
+    const ownerSignup = await signup('Rae Owner', 'rae@example.test');
+    assert.equal(ownerSignup.response.status, 201);
+    const ownerId = ownerSignup.data.user.id;
+    const ownerCookie = cookieOf(ownerSignup.response);
+    const finderSignup = await signup('Fin Finder', 'fin@example.test');
+    assert.equal(finderSignup.response.status, 201);
+    const finderId = finderSignup.data.user.id;
+    const finderCookie = cookieOf(finderSignup.response);
+    const observerSignup = await signup('Ollie Observer', 'ollie@example.test');
+    const observerCookie = cookieOf(observerSignup.response);
+    assert.equal(observerSignup.response.status, 201);
+    result = await call('/api/me', withCookie(finderCookie));
+    assert.deepEqual(result.data.user.email, 'fin@example.test');
+    assert.equal('password_hash' in result.data.user, false);
+    assert.equal('password_salt' in result.data.user, false);
+    assert.equal((await signup('Duplicate', 'rae@example.test')).response.status, 409);
+    assert.equal((await call('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'rae@example.test', password: 'wrong-password-123' }) })).response.status, 401);
+    const login = await call('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'FIN@example.test', password: 'rocket-backpack-2026!' }) });
+    assert.equal(login.response.status, 200);
+    const loginCookie = cookieOf(login.response);
+    const rateUser = await signup('Rate Test', 'rate@example.test');
+    assert.equal(rateUser.response.status, 201);
+    const rateCookie = cookieOf(rateUser.response);
+    for (let i = 0; i < 3; i++) assert.equal((await call('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'rate@example.test', password: 'rocket-backpack-2026!' }) })).response.status, 200, 'successful logins do not consume the failed-login limit');
+    for (let i = 0; i < 2; i++) assert.equal((await call('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'rate@example.test', password: 'incorrect-password' }) })).response.status, 401);
+    const blockedLogin = await call('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'rate@example.test', password: 'incorrect-password' }) });
+    assert.equal(blockedLogin.response.status, 429);
+    assert.equal(blockedLogin.response.headers.get('retry-after'), '60');
+    assert.match(blockedLogin.data.error, /Too many failed sign-in attempts\. Try again in 1 minute\./);
+    assert.equal((await call('/api/auth/logout', withCookie(loginCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }))).response.status, 200);
+    assert.equal((await call('/api/me', withCookie(loginCookie))).response.status, 401);
+    assert.equal((await call('/api/reports', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).response.status, 401);
+    assert.equal((await call('/api/reports', withCookie(ownerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }))).response.status, 400);
+
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF1sAAAAASUVORK5CYII=', 'base64');
+    const signature = '7f'.repeat(192);
+    async function createReport(type, title, question, answer, cookie, latitude, longitude) {
+      const form = new FormData();
+      Object.entries({ type, title, description: 'Blue canvas backpack with an orange rocket pin on the front.', category: 'Bags', date: '2026-12-08', location: 'Cubbon Park, Bengaluru', question, answer, contact: 'owner@example.test', imageSignature: signature, latitude: String(latitude), longitude: String(longitude) }).forEach(([k, v]) => form.append(k, v));
+      form.append('photo', new Blob([png], { type: 'image/png' }), 'backpack.png');
+      return call('/api/reports', withCookie(cookie, { method: 'POST', body: form }));
+    }
+    const lost = await createReport('lost', 'Blue canvas backpack', 'What pin is attached?', 'orange rocket', ownerCookie, 12.97, 77.59);
+    assert.equal(lost.response.status, 201);
+    const ownerFound = await createReport('found', 'Phone found by owner', 'What is the lock-screen note?', 'meet at the observatory', ownerCookie, 12.97, 77.59);
+    assert.equal(ownerFound.response.status, 201, 'one account can post both lost and found reports');
+    const found = await createReport('found', 'Blue backpack found', 'What is inside the small pocket?', 'green notebook', finderCookie, 12.98, 77.60);
+    assert.equal(found.response.status, 201);
+    const item = found.data.report;
+    result = await call('/api/reports');
+    const postedLost = result.data.reports.find(r => r.id === lost.data.report.id);
+    assert.ok(postedLost.matches.some(m => m.report.id === item.id && m.score > 20));
+    assert.equal('contact' in item, false);
+    assert.equal('question' in item, false);
+    assert.equal('answerHash' in item, false);
+    assert.equal('latitude' in item, false);
+    assert.equal('longitude' in item, false);
+
+    result = await call('/api/reports?type=lost&q=backpack&location=Cubbon');
+    assert.equal(result.data.reports.length, 1);
+    result = await call('/api/reports?lat=12.97&lon=77.59&radius=10&nearby=true');
+    assert.ok(result.data.reports.length >= 2);
+    assert.ok(result.data.reports.find(r => r.id === item.id).distanceKm > 0);
+    assert.equal('latitude' in result.data.reports[0], false);
+    assert.equal((await call('/api/reports?lat=999&lon=12&nearby=true')).response.status, 400);
+    result = await call(`/api/reports?lat=${geocoded.data.latitude}&lon=${geocoded.data.longitude}&radius=5&nearby=true`);
+    assert.ok(result.data.reports.length >= 2, 'geocoded coordinates feed the existing Haversine radius filter');
+    result = await call(item.image);
+    assert.equal(result.response.status, 200);
+    assert.equal(result.response.headers.get('x-content-type-options'), 'nosniff');
+
+    assert.equal((await call(`/api/questions?reportId=${item.id}`)).response.status, 401);
+    result = await call(`/api/questions?reportId=${encodeURIComponent(item.id)}`, withCookie(ownerCookie));
+    assert.equal(result.data.question, 'What is inside the small pocket?');
+    result = await call(`/api/questions?reportId=${encodeURIComponent(ownerFound.data.report.id)}`, withCookie(ownerCookie));
+    assert.equal(result.response.status, 403);
+    assert.match(result.data.error, /cannot claim your own listing/i);
+    const selfClaim = await call('/api/claims', withCookie(ownerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reportId: ownerFound.data.report.id, finderName: 'Rae', answer: 'meet at the observatory' }) }));
+    assert.equal(selfClaim.response.status, 403);
+    assert.match(selfClaim.data.error, /cannot claim your own listing/i);
+    const badAnswer = await call('/api/claims', withCookie(ownerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reportId: item.id, finderName: 'Rae', answer: 'wrong answer' }) }));
+    assert.equal(badAnswer.response.status, 403);
+    assert.match(badAnswer.data.error, /Only the item owner/);
+    assert.equal('contact' in badAnswer.data, false);
+    const claim = await call('/api/claims', withCookie(ownerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reportId: item.id, finderName: 'Rae', answer: 'green notebook' }) }));
+    assert.equal(claim.response.status, 201);
+    const { claimId } = claim.data;
+    assert.equal('token' in claim.data, false);
+    result = await call(`/api/questions?reportId=${encodeURIComponent(item.id)}`, withCookie(ownerCookie));
+    assert.deepEqual(result.data, { verified: true, claimId, status: 'open' }, 'verified claimant is returned to the existing conversation without another question');
+    const reusedClaim = await call('/api/claims', withCookie(ownerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reportId: item.id, finderName: 'Rae', answer: 'not needed after verification' }) }));
+    assert.equal(reusedClaim.response.status, 200);
+    assert.equal(reusedClaim.data.claimId, claimId);
+    assert.equal(reusedClaim.data.reused, true);
+    const secondClaim = await call('/api/claims', withCookie(observerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reportId: item.id, finderName: 'Ollie', answer: 'green notebook' }) }));
+    assert.equal(secondClaim.response.status, 201, 'a different claimant can verify the same active report');
+    const secondClaimId = secondClaim.data.claimId;
+    assert.notEqual(secondClaimId, claimId, 'each claimant has their own report-linked conversation');
+    const duplicateSecondClaim = await call('/api/claims', withCookie(observerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reportId: item.id, finderName: 'Ollie', answer: 'ignored after verification' }) }));
+    assert.equal(duplicateSecondClaim.data.claimId, secondClaimId, 'repeat verification reuses one conversation');
+    assert.equal((await call(`/api/claims/${claimId}`)).response.status, 401);
+    assert.equal((await call(`/api/claims/${claimId}`, withCookie(observerCookie))).response.status, 403);
+    result = await call(`/api/claims/${claimId}`, withCookie(ownerCookie));
+    assert.equal(result.data.claim.contact, 'owner@example.test');
+    result = await call(`/api/claims/${claimId}`, withCookie(finderCookie));
+    assert.equal(result.data.claim.contact, '');
+
+    result = await call('/api/dashboard', withCookie(finderCookie));
+    assert.equal(result.data.reports.length, 1);
+    assert.ok(result.data.reports[0].claims.some(c => c.id === claimId));
+    assert.ok(result.data.conversations.some(c => c.id === claimId));
+    assert.equal(result.data.conversations[0].role, 'owner');
+    assert.equal(result.data.conversations.length, 2, 'listing owner can see each verified claimant thread');
+    result = await call('/api/dashboard', withCookie(ownerCookie));
+    assert.equal(result.data.reports.length, 2);
+    assert.ok(result.data.reports.some(r => r.id === lost.data.report.id));
+    assert.ok(result.data.reports.some(r => r.id === ownerFound.data.report.id));
+    assert.equal(result.data.claims[0].id, claimId);
+    assert.equal(result.data.claims[0].contact, 'owner@example.test');
+    assert.equal(result.data.conversations[0].id, claimId);
+    assert.equal(result.data.conversations[0].role, 'finder');
+    assert.equal(result.data.conversations.length, 1, 'claimant sees the same single conversation');
+    assert.deepEqual((await call('/api/dashboard', withCookie(rateCookie))).data.conversations, [], 'unrelated account cannot see either participant\'s conversations');
+
+    result = await call(`/api/claims/${claimId}/messages`, withCookie(finderCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'Can we meet at the library entrance?' }) }));
+    assert.equal(result.response.status, 201);
+    result = await call(`/api/claims/${claimId}/messages`, withCookie(observerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'Unauthorized message' }) }));
+    assert.equal(result.response.status, 403);
+    result = await call(`/api/claims/${claimId}/messages`, withCookie(finderCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'Yes, Saturday at noon works.' }) }));
+    assert.equal(result.response.status, 201);
+    result = await call(`/api/claims/${claimId}`, withCookie(ownerCookie));
+    assert.equal(result.data.claim.messages.length, 3);
+    assert.deepEqual(result.data.claim.messages.map(m => m.senderId), [null, finderId, finderId]);
+    result = await call(`/api/claims/${claimId}`, withCookie(finderCookie));
+    assert.equal(result.data.claim.messages.at(-1).text, 'Yes, Saturday at noon works.');
+    result = await call(`/api/claims/${claimId}/messages`, withCookie(ownerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'I am the owner and can meet at the library.' }) }));
+    assert.equal(result.response.status, 201);
+    result = await call(`/api/claims/${claimId}`, withCookie(finderCookie));
+    assert.deepEqual(result.data.claim.messages.map(m => m.senderId), [null, finderId, finderId, ownerId]);
+    assert.equal(result.data.claim.messages[1].senderId, finderId, 'listing owner is the sender of their messages');
+    assert.equal(result.data.claim.messages[3].senderId, ownerId, 'claimant is the sender of their messages');
+    assert.equal((await call(`/api/claims/${secondClaimId}/messages`, withCookie(observerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'I can meet near the station.' }) }))).response.status, 201);
+    assert.equal((await call(`/api/claims/${secondClaimId}`, withCookie(finderCookie))).data.claim.messages.at(-1).senderId, observerSignup.data.user.id, 'second claimant ID is persisted on messages');
+    assert.equal((await call(`/api/claims/${secondClaimId}`, withCookie(finderCookie))).data.claim.contact, '', 'listing owner never receives the claimant-only contact field');
+
+    result = await call(`/api/claims/${claimId}/complete`, withCookie(finderCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }));
+    assert.equal(result.data.status, 'completed');
+    result = await call('/api/reports');
+    assert.equal(result.data.reports.some(r => r.id === item.id), false, 'recovered listing is removed from active browse results');
+    assert.equal(result.data.reports.flatMap(r => r.matches || []).some(m => m.report.id === item.id), false, 'recovered listing is omitted from match results');
+    result = await call(`/api/reports?type=found`);
+    assert.equal(result.data.reports.some(r => r.id === item.id), false);
+    result = await call(`/api/reports?lat=12.98&lon=77.60&radius=10&nearby=true`);
+    assert.equal(result.data.reports.some(r => r.id === item.id), false, 'recovered listing is removed from nearby search');
+    result = await call(`/api/reports/${item.id}`);
+    assert.equal(result.data.report.status, 'recovered', 'report remains available in history');
+    assert.deepEqual(result.data.report.matches, []);
+    assert.equal((await call(`/api/questions?reportId=${encodeURIComponent(item.id)}`, withCookie(rateCookie))).response.status, 409, 'new claimant cannot start verification after handoff');
+    assert.equal((await call('/api/claims', withCookie(rateCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reportId: item.id, answer: 'green notebook' }) }))).response.status, 409);
+    const secondClaimAfterHandoff = await call(`/api/claims/${secondClaimId}`, withCookie(observerCookie));
+    assert.equal(secondClaimAfterHandoff.data.claim.status, 'completed', 'all other open claims close when this report is handed off');
+    assert.equal(secondClaimAfterHandoff.data.claim.contact, '', 'claimants cannot see contact after handoff');
+    assert.equal(secondClaimAfterHandoff.data.claim.messages.at(-1).from, 'system', 'closed claim history receives a handoff notice');
+    assert.equal((await call(`/api/claims/${secondClaimId}/messages`, withCookie(observerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'Another meeting request' }) }))).response.status, 409, 'other claimant threads become read-only');
+    assert.equal((await call(`/api/claims/${secondClaimId}`, withCookie(rateCookie))).response.status, 403, 'nonparticipants cannot access a second claimant thread');
+    assert.equal((await call(`/api/claims/${claimId}/complete`, withCookie(finderCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }))).data.status, 'completed');
+    assert.equal((await call('/api/questions?reportId=' + encodeURIComponent(item.id), withCookie(ownerCookie))).data.status, 'completed', 'claimant can reopen completed conversation without a repeat Owner Check');
+    result = await call(`/api/claims/${claimId}/messages`, withCookie(finderCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'Late message' }) }));
+    assert.equal(result.response.status, 409);
+
+    await call('/api/auth/logout', withCookie(ownerCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }));
+    await call('/api/auth/logout', withCookie(finderCookie, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }));
+    const ownerRelogin = await call('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'rae@example.test', password: 'rocket-backpack-2026!' }) });
+    const finderRelogin = await call('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'fin@example.test', password: 'rocket-backpack-2026!' }) });
+    assert.equal(ownerRelogin.response.status, 200);
+    assert.equal(finderRelogin.response.status, 200);
+    const claimantAfterLogin = await call('/api/dashboard', withCookie(cookieOf(ownerRelogin.response)));
+    const listingOwnerAfterLogin = await call('/api/dashboard', withCookie(cookieOf(finderRelogin.response)));
+    assert.equal(claimantAfterLogin.data.conversations[0].id, claimId);
+    assert.ok(listingOwnerAfterLogin.data.conversations.some(c => c.id === claimId));
+    assert.ok(listingOwnerAfterLogin.data.conversations.some(c => c.id === secondClaimId));
+    assert.equal(claimantAfterLogin.data.conversations[0].status, 'completed');
+    assert.ok(listingOwnerAfterLogin.data.conversations.every(c => c.status === 'completed'));
+    assert.equal(claimantAfterLogin.data.reports.find(r => r.id === item.id)?.status, undefined, 'claimant does not see another user\'s listing in own reports');
+    assert.equal(listingOwnerAfterLogin.data.reports.find(r => r.id === item.id)?.status, 'recovered', 'owner history preserves recovered listing');
+    const claimantThreadAfterLogin = await call(`/api/claims/${claimId}`, withCookie(cookieOf(ownerRelogin.response)));
+    const listingOwnerThreadAfterLogin = await call(`/api/claims/${claimId}`, withCookie(cookieOf(finderRelogin.response)));
+    assert.equal(claimantThreadAfterLogin.data.claim.messages.length, 5);
+    assert.equal(listingOwnerThreadAfterLogin.data.claim.messages.length, 5);
+    assert.deepEqual(claimantThreadAfterLogin.data.claim.messages.map(m => m.senderId), [null, finderId, finderId, ownerId, null]);
+    assert.deepEqual(listingOwnerThreadAfterLogin.data.claim.messages.map(m => m.senderId), [null, finderId, finderId, ownerId, null]);
+    const observerRelogin = await call('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'ollie@example.test', password: 'rocket-backpack-2026!' }) });
+    assert.equal(observerRelogin.response.status, 200);
+    const observerAfterLogin = await call('/api/dashboard', withCookie(cookieOf(observerRelogin.response)));
+    assert.equal(observerAfterLogin.data.conversations[0].id, secondClaimId, 'second claimant sees their same persisted thread after relogin');
+    assert.equal(observerAfterLogin.data.conversations[0].status, 'completed');
+    const observerThreadAfterLogin = await call(`/api/claims/${secondClaimId}`, withCookie(cookieOf(observerRelogin.response)));
+    assert.equal(observerThreadAfterLogin.data.claim.messages.length, 3, 'second claimant messages and handoff notice persist across relogin');
+    const ownerViewSecondThread = await call(`/api/claims/${secondClaimId}`, withCookie(cookieOf(finderRelogin.response)));
+    assert.deepEqual(ownerViewSecondThread.data.claim.messages, observerThreadAfterLogin.data.claim.messages, 'both participants see identical persisted messages after relogin');
+    assert.equal((await call('/api/reports')).data.reports.some(r => r.id === item.id), false, 'refresh and relogin do not reactivate the item');
+  } finally {
+    child.kill();
+    await new Promise(resolve => {
+      if (child.exitCode !== null) return resolve();
+      child.once('exit', resolve);
+      const timeout = setTimeout(resolve, 700); timeout.unref();
+    });
+    await fs.rm(temp, { recursive: true, force: true });
+    await new Promise(resolve => nominatim.close(resolve));
+  }
+});

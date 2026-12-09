@@ -1,0 +1,9 @@
+node_modules
+data
+uploads
+.git
+.codex
+.env*
+*.sqlite*
+*.db
+*.db-*
