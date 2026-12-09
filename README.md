@@ -70,3 +70,9 @@ npm test
 ```
 
 The test uses a temporary SQLite database, a local HTTP server, and a local mocked Nominatim endpoint; it makes no external geocoding requests. It covers place lookup, normalized cache hits, invalid places and provider failures, geocoded-coordinate radius filtering, signup/login/logout, report ownership, upload/serving, search and type filtering, approximate nearby distances, verification/privacy, account isolation, messaging, and handoff completion.
+
+## Original repository introduction
+
+Original repository title: FindMate---AI.
+
+FindMate AI is an intelligent Lost &amp; Found platform that helps people recover lost belongings through smart matching, location-based discovery, secure owner verification, and real-time communication between owners and finders.
